@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from loguru import logger
 
+from .server.admin import router as admin_router
 from .server.chat import router as chat_router
 from .server.health import router as health_router
 from .server.media import router as media_router
@@ -56,8 +57,10 @@ async def lifespan(app: FastAPI):
     try:
         await pool.init()
     except Exception as e:
-        logger.exception(f"Failed to initialize Gemini clients: {e}")
-        raise
+        logger.error(
+            f"Gemini clients failed to initialize at startup: {e}. "
+            "Server will stay up so accounts can be configured via /settings."
+        )
 
     cleanup_task = asyncio.create_task(_run_retention_cleanup(cleanup_stop_event))
     # Give the cleanup task a chance to start and surface immediate failures.
@@ -98,6 +101,7 @@ def create_app() -> FastAPI:
     add_exception_handler(app)
 
     app.include_router(health_router, tags=["Health"])
+    app.include_router(admin_router, tags=["Admin"])
     app.include_router(chat_router, tags=["Chat"])
     app.include_router(media_router, tags=["Media"])
 

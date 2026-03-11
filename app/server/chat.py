@@ -38,7 +38,6 @@ from app.models import (
     FunctionTool,
     ImageGeneration,
     ImageGenerationCall,
-    ModelData,
     ModelListResponse,
     ResponseCreateRequest,
     ResponseCreateResponse,
@@ -61,6 +60,7 @@ from app.server.middleware import (
     get_temp_dir,
     verify_api_key,
 )
+from app.server.model_registry import get_available_models, get_model_by_name
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
 from app.utils import g_config
 from app.utils.helper import (
@@ -903,59 +903,6 @@ def _convert_instructions_to_app_messages(
             instruction_messages.append(AppMessage(role=role, content=converted or None))
 
     return instruction_messages
-
-
-def _get_model_by_name(name: str) -> Model:
-    """Retrieve a Model instance by name."""
-    strategy = g_config.gemini.model_strategy
-    custom_models = {m.model_name: m for m in g_config.gemini.models if m.model_name}
-
-    if name in custom_models:
-        return Model.from_dict(custom_models[name].model_dump())
-
-    if strategy == "overwrite":
-        raise ValueError(f"Model '{name}' not found in custom models (strategy='overwrite').")
-
-    return Model.from_name(name)
-
-
-async def _get_available_models(pool: GeminiClientPool) -> list[ModelData]:
-    """Return a list of available models based on the configuration strategy and per-client accounts."""
-    now = int(datetime.now(tz=UTC).timestamp())
-    strategy = g_config.gemini.model_strategy
-    models_data = []
-    seen_model_ids = set()
-
-    for m in g_config.gemini.models:
-        if m.model_name and m.model_name not in seen_model_ids:
-            models_data.append(
-                ModelData(
-                    id=m.model_name,
-                    created=now,
-                    owned_by="custom",
-                )
-            )
-            seen_model_ids.add(m.model_name)
-
-    if strategy == "append":
-        for client in pool.clients:
-            if not client.running():
-                continue
-
-            client_models = client.list_models()
-            if client_models:
-                for am in client_models:
-                    if am.id and am.id not in seen_model_ids:
-                        models_data.append(
-                            ModelData(
-                                id=am.id,
-                                created=now,
-                                owned_by="gemini-web",
-                            )
-                        )
-                        seen_model_ids.add(am.id)
-
-    return models_data
 
 
 async def _find_reusable_session(
@@ -2164,7 +2111,7 @@ def _create_responses_real_streaming_response(
 @router.get("/v1/models", response_model=ModelListResponse)
 async def list_models(api_key: str = Depends(verify_api_key)):
     pool = GeminiClientPool()
-    models = await _get_available_models(pool)
+    models = await get_available_models(pool)
     return ModelListResponse(data=models)
 
 
@@ -2178,7 +2125,7 @@ async def create_chat_completion(
     base_url = str(raw_request.base_url)
     pool, db = GeminiClientPool(), LMDBConversationStore()
     try:
-        model = _get_model_by_name(request.model)
+        model = get_model_by_name(request.model)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if not request.messages:
@@ -2236,7 +2183,10 @@ async def create_chat_completion(
         resp_or_stream = await _send_with_split(
             session, m_input, files=files, stream=bool(request.stream)
         )
+        pool.report_request_result(client.id, success=True)
     except Exception as e:
+        if client:
+            pool.report_request_result(client.id, success=False, error=str(e))
         logger.error(f"Gemini API error: {e}")
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
 
@@ -2446,7 +2396,7 @@ async def create_response(
     )
     pool, db = GeminiClientPool(), LMDBConversationStore()
     try:
-        model = _get_model_by_name(request.model)
+        model = get_model_by_name(request.model)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -2487,7 +2437,10 @@ async def create_response(
         resp_or_stream = await _send_with_split(
             session, m_input, files=files, stream=bool(request.stream)
         )
+        pool.report_request_result(client.id, success=True)
     except Exception as e:
+        if client:
+            pool.report_request_result(client.id, success=False, error=str(e))
         logger.error(f"Gemini API error: {e}")
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
 

@@ -308,21 +308,24 @@ class LMDBConversationStore(metaclass=Singleton):
         """
         try:
             with self._get_transaction(write=False) as txn:
-                data = txn.get(key.encode("utf-8"), default=None)
-                if not data:
-                    return None
-
-                storage_data = orjson.loads(data)
-                conv = ConversationInStore.model_validate(storage_data)
-
-                logger.debug(f"Retrieved {len(conv.messages)} messages with key: {key[:12]}")
-                return conv
+                return self._get_from_txn(txn, key)
         except (Error, orjson.JSONDecodeError) as e:
             logger.error(f"Failed to retrieve/parse messages with key {key[:12]}: {e}")
             return None
         except Exception as e:
             logger.error(f"Unexpected error retrieving messages with key {key[:12]}: {e}")
             return None
+
+    def _get_from_txn(self, txn: Transaction, key: str) -> ConversationInStore | None:
+        """Retrieve and parse a record from an existing transaction."""
+        data = txn.get(key.encode("utf-8"), default=None)
+        if not data:
+            return None
+
+        storage_data = orjson.loads(data)
+        conv = ConversationInStore.model_validate(storage_data)
+        logger.debug(f"Retrieved {len(conv.messages)} messages with key: {key[:12]}")
+        return conv
 
     def find(self, model: str, messages: list[AppMessage]) -> ConversationInStore | None:
         """
@@ -382,7 +385,7 @@ class LMDBConversationStore(metaclass=Singleton):
                     if mapped := txn.get(key.encode("utf-8")):
                         candidate_keys = self._decode_index_value(mapped)
                         for ck in reversed(candidate_keys):
-                            if conv := self.get(ck):
+                            if conv := self._get_from_txn(txn, ck):
                                 if len(conv.messages) != target_len:
                                     continue
 
@@ -397,14 +400,15 @@ class LMDBConversationStore(metaclass=Singleton):
 
                                 if match_found:
                                     return conv
+
+                    # Legacy fallback for direct hash-key storage.
+                    if conv := self._get_from_txn(txn, message_hash):
+                        return conv
             except Error as e:
                 logger.error(
                     f"LMDB error while searching for hash {message_hash} and client {c.id}: {e}"
                 )
                 continue
-
-            if conv := self.get(message_hash):
-                return conv
         return None
 
     def exists(self, key: str) -> bool:

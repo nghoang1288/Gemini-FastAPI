@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+from datetime import UTC, datetime
 
 from loguru import logger
 
@@ -17,32 +18,53 @@ class GeminiClientPool(metaclass=Singleton):
         self._id_map: dict[str, GeminiClientWrapper] = {}
         self._round_robin: deque[GeminiClientWrapper] = deque()
         self._restart_locks: dict[str, asyncio.Lock] = {}
+        self._usage: dict[str, dict[str, int | str | None]] = {}
 
+        self._load_clients_from_config()
+
+    def _load_clients_from_config(self) -> None:
         if len(g_config.gemini.clients) == 0:
             raise ValueError("No Gemini clients configured")
 
-        for c in g_config.gemini.clients:
+        previous_usage = self._usage.copy()
+
+        self._clients = []
+        self._id_map = {}
+        self._round_robin = deque()
+        self._restart_locks = {}
+        self._usage = {}
+
+        for config_client in g_config.gemini.clients:
             client = GeminiClientWrapper(
-                client_id=c.id,
-                **c.model_dump(exclude={"id"}),
+                client_id=config_client.id,
+                **config_client.model_dump(exclude={"id"}),
             )
             self._clients.append(client)
-            self._id_map[c.id] = client
+            self._id_map[config_client.id] = client
             self._round_robin.append(client)
-            self._restart_locks[c.id] = asyncio.Lock()
+            self._restart_locks[config_client.id] = asyncio.Lock()
+            previous = previous_usage.get(config_client.id, {})
+            self._usage[config_client.id] = {
+                "selected": int(previous.get("selected", 0) or 0),
+                "success": int(previous.get("success", 0) or 0),
+                "failure": int(previous.get("failure", 0) or 0),
+                "last_used": previous.get("last_used"),
+                "last_error": previous.get("last_error"),
+            }
 
     async def init(self) -> None:
         """Initialize all clients in the pool."""
-        success_count = 0
-        for client in self._clients:
-            if not client.running():
-                try:
-                    await client.init()
-                except Exception:
-                    logger.exception(f"Failed to initialize client {client.id}")
-
+        async def _init_client(client: GeminiClientWrapper) -> bool:
             if client.running():
-                success_count += 1
+                return True
+            try:
+                await client.init()
+            except Exception:
+                logger.exception(f"Failed to initialize client {client.id}")
+            return client.running()
+
+        results = await asyncio.gather(*[_init_client(client) for client in self._clients])
+        success_count = sum(1 for is_ready in results if is_ready)
 
         if success_count == 0:
             raise RuntimeError("Failed to initialize any Gemini clients")
@@ -57,7 +79,13 @@ class GeminiClientPool(metaclass=Singleton):
             if not client:
                 raise ValueError(f"Client id {client_id} not found")
             if await self._ensure_client_ready(client):
+                self._mark_selected(client.id)
                 return client
+            self.report_request_result(
+                client.id,
+                success=False,
+                error=f"Gemini client {client_id} could not be restarted",
+            )
             raise RuntimeError(
                 f"Gemini client {client_id} is not running and could not be restarted"
             )
@@ -66,6 +94,7 @@ class GeminiClientPool(metaclass=Singleton):
             client = self._round_robin[0]
             self._round_robin.rotate(-1)
             if await self._ensure_client_ready(client):
+                self._mark_selected(client.id)
                 return client
 
         raise RuntimeError("No Gemini clients are currently available")
@@ -99,3 +128,36 @@ class GeminiClientPool(metaclass=Singleton):
     def status(self) -> dict[str, bool]:
         """Return running status for each client."""
         return {client.id: client.running() for client in self._clients}
+
+    def _mark_selected(self, client_id: str) -> None:
+        usage = self._usage.get(client_id)
+        if not usage:
+            return
+        usage["selected"] = int(usage["selected"] or 0) + 1
+        usage["last_used"] = datetime.now(tz=UTC).isoformat()
+
+    def report_request_result(self, client_id: str, success: bool, error: str | None = None) -> None:
+        usage = self._usage.get(client_id)
+        if not usage:
+            return
+        key = "success" if success else "failure"
+        usage[key] = int(usage[key] or 0) + 1
+        usage["last_used"] = datetime.now(tz=UTC).isoformat()
+        if error:
+            usage["last_error"] = error
+        elif success:
+            usage["last_error"] = None
+
+    def usage_stats(self) -> dict[str, object]:
+        return {
+            "total_clients": len(self._clients),
+            "round_robin_order": [client.id for client in self._round_robin],
+            "status": self.status(),
+            "per_client": self._usage,
+        }
+
+    async def reload(self, init_clients: bool = True) -> None:
+        """Reload clients from in-memory config and optionally initialize them."""
+        self._load_clients_from_config()
+        if init_clients:
+            await self.init()

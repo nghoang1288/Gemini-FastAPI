@@ -13,12 +13,10 @@ async def health_check():
     db = LMDBConversationStore()
 
     try:
-        await pool.init()
+        client_status = pool.status()
     except Exception as e:
-        logger.error(f"Failed to initialize Gemini clients: {e}")
+        logger.error(f"Failed to query Gemini client status: {e}")
         return HealthCheckResponse(ok=False, error=str(e))
-
-    client_status = pool.status()
 
     if not all(client_status.values()):
         logger.warning("One or more Gemini clients not running")
